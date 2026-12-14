@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ffmatch"
+version = "0.1.0"
+description = "Transcode media to a verified reference stream configuration"
+requires-python = ">=3.10"
+readme = "README.md"
+dependencies = []
+
+[project.scripts]
+ffmatch = "ffmatch.cli:main"
+
+[tool.setuptools]
+packages = ["ffmatch"]
