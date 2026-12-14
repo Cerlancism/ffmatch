@@ -9,14 +9,24 @@ stream configuration. The CLI checks the result before making it available.
 Install Python 3.10+ and put FFmpeg and ffprobe on your PATH. Tested with
 FFmpeg 7.1.6, including libx264 and libx265. No Python runtime dependencies.
 
-From the repository root, run directly or install the command in a virtual environment.
+On Linux or macOS, run the launcher from the checkout. The first run creates
+`.venv` beside the script using `python3 -m venv`. Later runs reuse it.
+The launcher runs the current source directly, so updates take effect without
+reinstalling. No activation or package downloads are needed.
 
 ```sh
-python3 -m ffmatch --help
-python3 -m pip install .
-ffmatch reference.wav recording.flac matched.wav
-ffmatch reference-video.mp4 footage.mov matched.mp4
+./ffmatch.sh --help
+./ffmatch.sh reference.wav recording.flac matched.wav
+./ffmatch.sh --stream-only example.mp4 "phone footage.mov" result.mp4
 ```
+
+You can call the script from another directory. Relative media paths resolve
+from your working directory. All arguments and the CLI exit status pass through.
+
+Alternatively, run `python3 -m ffmatch` from the repository root or install
+the standalone `ffmatch` command with `python3 -m pip install .` in a virtual
+environment. The examples below use the installed command. You can substitute
+`./ffmatch.sh` for `ffmatch`.
 
 Use the same extension for the reference and output. Choose a new output path.
 The parent directory must exist and support hard links. Paths with spaces work
