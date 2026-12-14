@@ -9,11 +9,13 @@ import unittest
 from collections import Counter
 from fractions import Fraction
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 from ffmatch.cli import transcode
 from ffmatch.encode import VideoPlan, x26x_args
-from ffmatch.probe import FrameStats, MatchError, Media, check_frames, encoder_settings
+from ffmatch.probe import (FrameStats, MatchError, Media, check_audio, check_frames,
+                           duration_us, encoder_settings, run, scan)
 
 
 def make(path, *args):
@@ -26,6 +28,41 @@ def lavfi(spec):
 
 
 class ArgumentTests(unittest.TestCase):
+    def test_target_duration(self):
+        metadata = {"streams": [{"duration": "0.2"},
+                                {"duration_ts": 24024, "time_base": "1/48000"}]}
+        self.assertEqual(duration_us(metadata), 500500)
+        metadata["format"] = {"duration": "0.625001"}
+        self.assertEqual(duration_us(metadata), 625001)
+        self.assertIsNone(duration_us({"format": {"duration": "N/A"}}))
+
+    def test_parallel_scans_overlap_and_propagate_audio_failure(self):
+        media = Media(Path("av.mp4"), "mp4", [{"codec_type": "video"}, {"codec_type": "audio"}])
+        # Both checks must be running before either can finish.
+        barrier = Barrier(2, timeout=5)
+
+        def audio(*args, **kwargs):
+            barrier.wait()
+            raise MatchError("audio decode failed")
+
+        def video(*args, **kwargs):
+            barrier.wait()
+
+        with patch("ffmatch.probe.check_audio", side_effect=audio), \
+                patch("ffmatch.probe.check_frames", side_effect=video):
+            with self.assertRaisesRegex(MatchError, "audio decode failed"):
+                scan(media, parallel=True, limit_us=125000)
+
+    def test_unknown_duration_skips_extended_reference_scans(self):
+        media = Media(Path("av.mp4"), "mp4", [
+            {"codec_type": "video", "r_frame_rate": "24/1", "time_base": "1/24000"},
+            {"codec_type": "audio"}
+        ])
+        with patch("ffmatch.probe.subprocess.Popen") as process:
+            stats = scan(media, parallel=True, allow_vfr=True, limit_us=0)
+            process.assert_not_called()
+        self.assertEqual((stats.fps, stats.count, stats.interval), (24, 0, None))
+
     def test_interval_inference(self):
         frames = FrameStats(Fraction(24), False, 120, Counter([12, 48, 12, 48]))
         self.assertEqual(VideoPlan.from_reference(frames, {}).keyint, 48)
@@ -149,6 +186,56 @@ class TranscodeTests(unittest.TestCase):
         self.cli("--stream-only", ref, self.square, output)
         video, audio = Media.read(output).streams
         self.assertEqual((video["width"], audio["sample_rate"]), (160, "48000"))
+
+    def test_best_effort_keeps_decodable_aac_with_different_headers(self):
+        # Remux ADTS to produce a two-byte AAC-LC config. The native AAC encoder
+        # emits a five-byte config for the same 48 kHz stereo stream.
+        adts = make(self.out / "source.aac", *lavfi("sine=r=48000:d=1"),
+                    "-ac", "2", "-c:a", "aac", "-f", "adts")
+        for ext in ("mp4", "m4a"):
+            with self.subTest(ext=ext):
+                inputs = ["-i", self.wide] if ext == "mp4" else []
+                ref = make(self.out / f"ref.{ext}", *inputs, "-i", adts,
+                           "-c", "copy", "-bsf:a", "aac_adtstoasc")
+                output = self.out / f"matched.{ext}"
+                error = self.cli("--stream-only", ref, self.square, output, success=False)
+                self.assertIn("audio.extradata_hash", error)
+                self.assertFalse(output.exists())
+                messages = self.cli("--best-effort", ref, self.square, output)
+                self.assertIn("warning: audio.extradata_hash", messages)
+                result = Media.read(output)
+                check_audio(result)
+                audio = result.get("audio")
+                self.assertEqual((audio["sample_rate"], audio["channels"]), ("48000", 2))
+
+    def test_best_effort_bounds_both_reference_scans_only(self):
+        ref = make(self.out / "long.mp4", *lavfi("color=s=160x90:r=24:d=3"),
+                   *lavfi("sine=d=3"), "-c:v", "libx264", "-g", "12", "-c:a", "aac")
+        output = self.out / "target-length.mp4"
+        with patch("ffmatch.probe.run", wraps=run) as calls, \
+                patch("ffmatch.probe.check_frames", wraps=check_frames) as videos, \
+                patch("sys.stderr", new_callable=io.StringIO) as messages:
+            transcode(ref, self.square, output, best_effort=True, verbose=True)
+        # The third keyframe starts exactly at the one-second cutoff.
+        self.assertIn("encoder maximum", messages.getvalue())
+        self.assertIn("reference scan limit 1 s", messages.getvalue())
+        self.assertEqual([c.kwargs["limit_us"] for c in videos.call_args_list], [1000000, None])
+        commands = [c.args[0] for c in calls.call_args_list if "-abort_on" in c.args[0]]
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[0][commands[0].index("-t") + 1], "1000000us")
+        self.assertNotIn("-t", commands[1])
+        self.assertEqual(Media.read(output).duration_us, 1000000)
+        media = Media.read(ref)
+        sample = check_frames(media, media.get("video"), limit_us=500000)
+        self.assertEqual((sample.count, sample.interval), (12, None))
+        self.assertEqual(check_frames(media, media.get("video")).count, 72)
+
+    def test_best_effort_still_rejects_undecodable_output(self):
+        output = self.out / "invalid.wav"
+        with patch("ffmatch.probe.check_audio", side_effect=[None, MatchError("decode failed")]):
+            with self.assertRaisesRegex(MatchError, "decode failed"):
+                transcode(self.wav, self.square, output, best_effort=True)
+        self.assertEqual(list(self.out.iterdir()), [])
 
     def test_missing_track(self):
         error = self.cli(self.wide, self.wav, self.out / "out.mp4", success=False)

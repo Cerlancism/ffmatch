@@ -48,17 +48,33 @@ Use the same extension for the reference and output. Choose a new output path.
 The parent directory must exist and support hard links. Paths with spaces work
 when quoted. Use `-v` to see the FFmpeg command.
 
-## Best-effort video matching
+## Best-effort video and audio matching
 
-Use `--best-effort` for AV1, files with missing encoder metadata, or video
+Use `--best-effort` for AV1, files with missing encoder metadata, or media
 where the original settings cannot be reproduced exactly.
 
 ```sh
 ./ffmatch.sh --best-effort reference.mp4 "my footage.mov" matched.mp4
+./ffmatch.sh --best-effort reference.m4a recording.wav matched.m4a
 ```
 
 The CLI prints the requested and measured video settings to stderr. It
 checks the decoded output and reports differences before saving it.
+
+**Reference scanning.** For a 30-second target, ffmatch scans at most the
+first 30 seconds of the reference. Add `-v` to see the scan limit. If the
+target has no usable container or track duration, ffmatch warns and uses
+reference metadata and encoder headers alone. Changes later in the reference
+may go undetected.
+
+When both tracks are present, audio and video scans run concurrently.
+FFmpeg and ffprobe choose the decoder thread count automatically. The
+entire encoded output is still checked before saving.
+
+**Audio differences.** In this mode, audio configuration differences such
+as an AAC or Opus header hash mismatch produce warnings. A decodable output
+can still be saved, including for audio-only files. Missing tracks and
+decode errors remain fatal.
 
 | Property | How it is matched |
 | --- | --- |
@@ -80,10 +96,9 @@ uses the encoder default. Scene changes can affect actual spacing. Matching
 10-bit output cannot restore precision lost in an 8-bit source.
 
 Best-effort mode still requires the reference container, video codec,
-resolution, pixel aspect ratio and track structure. Audio uses the same
-checks as `--stream-only`. Decode failures, unsupported conversions and
-encoder errors still stop the command. Use the default mode when a
-video setting mismatch must prevent publication.
+resolution, pixel aspect ratio and track structure. Unsupported conversions
+and encoder errors still stop the command. Use the default mode when a
+setting mismatch must prevent publication.
 
 ## What can be matched exactly?
 
@@ -141,11 +156,12 @@ variable-rate MP3 can fail.
   aspect ratio, frame rate, time base, field order, color tags, chroma
   location and reported frame reordering. Audio checks include codec,
   tag, profile, sample format, sample rate, channel count, layout and bit
-  depth. Both modes compare SHA-256 codec header hashes for H.264, HEVC,
+  depth. Strict and stream-only modes compare SHA-256 codec header hashes for H.264, HEVC,
   AAC and Opus. Chapters and descriptive metadata are outside the match.
 - Use progressive SDR references with even dimensions and no rotation.
-  Variable frame rates require `--best-effort`. The full reference and output are decoded to check
-  timestamps and audio readability. This adds processing time. Unusual
+  Variable frame rates require `--best-effort`. Strict and stream-only modes
+  decode the full reference and output to check timestamps and audio
+  readability. This adds processing time. Unusual
   encoder options, different encoder versions or a different muxer can
   cause a strict comparison to fail.
 - Output is encoded in a temporary directory beside the destination and

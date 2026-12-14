@@ -8,8 +8,8 @@ import tempfile
 from pathlib import Path
 
 from .encode import VideoPlan, command
-from .probe import (FrameStats, MatchError, Media, check_audio, check_frames,
-                    encoder_settings, pixel_depths, ratio, run)
+from .probe import (FrameStats, MatchError, Media, encoder_settings, pixel_depths,
+                    ratio, run, scan)
 
 COMMON = ("codec_type", "codec_name", "codec_tag_string", "profile", "time_base",
           "bits_per_raw_sample")
@@ -18,6 +18,7 @@ VIDEO = ("width", "height", "coded_width", "coded_height", "pix_fmt", "level",
          "color_primaries", "chroma_location", "has_b_frames", "refs",
          "sample_aspect_ratio", "r_frame_rate")
 AUDIO = ("sample_fmt", "sample_rate", "channels", "channel_layout", "bits_per_sample")
+REQUIRED_VIDEO = ("codec_name", "width", "height", "sample_aspect_ratio")
 
 
 def value(stream: dict, key: str):
@@ -60,7 +61,7 @@ def report_spacing(plan: VideoPlan, measured: FrameStats) -> None:
 
 
 def verify(ref: Media, result: Media, settings: dict, stream_only: bool,
-           plan: VideoPlan | None = None) -> None:
+           plan: VideoPlan | None = None, *, best_effort=False) -> None:
     if ref.container != result.container or len(ref.streams) != len(result.streams):
         raise MatchError("Output container or stream count differs from reference")
     differences = []
@@ -69,17 +70,18 @@ def verify(ref: Media, result: Media, settings: dict, stream_only: bool,
         if actual["codec_type"] != kind:
             raise MatchError("Output stream order differs from reference")
         fields = COMMON + (VIDEO if kind == "video" else AUDIO)
-        approximate = kind == "video" and plan is not None
-        if not approximate and expected["codec_name"] in ("h264", "hevc", "aac", "opus"):
+        if expected["codec_name"] in ("aac", "opus") or (
+            not best_effort and expected["codec_name"] in ("h264", "hevc")
+        ):
             fields += ("extradata_hash",)
         if expected["codec_name"].startswith("pcm_") or expected["codec_name"] == "mp3":
             fields += ("bit_rate",)
         for key in fields:
-            a = plan.fps if approximate and key == "r_frame_rate" else value(expected, key)
+            a = plan.fps if plan and key == "r_frame_rate" else value(expected, key)
             b = value(actual, key)
             if a != b:
                 message = f"{kind}.{key}: expected {a}, got {b}"
-                if approximate and key not in ("codec_name", "width", "height", "sample_aspect_ratio"):
+                if best_effort and (kind == "audio" or key not in REQUIRED_VIDEO):
                     print(f"ffmatch: warning: {message}", file=sys.stderr)
                 else:
                     differences.append(message)
@@ -90,14 +92,14 @@ def verify(ref: Media, result: Media, settings: dict, stream_only: bool,
                     if settings.get(key) != output_settings.get(key):
                         differences.append(f"encoder.{key}: expected {settings.get(key)}, "
                                            f"got {output_settings.get(key)}")
-            measured = check_frames(result, actual)
-            if plan:
-                print("ffmatch: output:", describe_video(actual, measured.fps, measured.interval),
-                      file=sys.stderr)
-                report_spacing(plan, measured)
-    check_audio(result)
     if differences:
         raise MatchError("Verification failed:\n  " + "\n  ".join(differences))
+    # Never apply the reference sampling limit to the newly encoded file.
+    measured = scan(result, parallel=best_effort)
+    if plan and measured:
+        print("ffmatch: output:", describe_video(result.get("video"), measured.fps, measured.interval),
+              file=sys.stderr)
+        report_spacing(plan, measured)
 
 
 def transcode(reference: Path, target: Path, output: Path, *,
@@ -113,9 +115,17 @@ def transcode(reference: Path, target: Path, output: Path, *,
     source = Media.read(target)
     video = next((s for s in ref.streams if s["codec_type"] == "video"), None)
     settings = encoder_settings(reference, video) if video else {}
+    frames = None
+    if best_effort:
+        if source.duration_us is None:
+            print("ffmatch: warning: target duration unknown, using reference metadata only",
+                  file=sys.stderr)
+        elif verbose:
+            print(f"ffmatch: reference scan limit {source.duration_us / 1_000_000:g} s",
+                  file=sys.stderr)
+        frames = scan(ref, parallel=True, allow_vfr=True, limit_us=source.duration_us or 0)
     plan = None
-    if best_effort and video:
-        frames = check_frames(ref, video, allow_vfr=True)
+    if frames is not None:
         plan = VideoPlan.from_reference(frames, settings)
         if frames.variable:
             print(f"ffmatch: variable frame rate, using constant {plan.fps} fps "
@@ -127,10 +137,9 @@ def transcode(reference: Path, target: Path, output: Path, *,
                   "or encoder default", file=sys.stderr)
             settings = {}
     args = command(ref, source, settings, stream_only or best_effort, plan)
-    check_audio(ref)
-    if video and not plan:
-        check_frames(ref, video)
-    if stream_only or (best_effort and not video):
+    if not best_effort:
+        scan(ref)
+    if stream_only:
         print("ffmatch: verifying stream format only. Original encoder settings and "
               "variable bitrates are not guaranteed.", file=sys.stderr)
     with tempfile.TemporaryDirectory(prefix=".ffmatch-", dir=output.parent) as staging:
@@ -138,7 +147,8 @@ def transcode(reference: Path, target: Path, output: Path, *,
         if verbose:
             print(shlex.join([*args, str(temp)]), file=sys.stderr)
         run([*args, str(temp)])
-        verify(ref, Media.read(temp, template=True), settings, stream_only, plan)
+        verify(ref, Media.read(temp, template=True), settings, stream_only, plan,
+               best_effort=best_effort)
         # Atomic no-clobber publication, even if someone created output during encoding.
         os.link(temp, output)
 
@@ -154,7 +164,8 @@ def main(argv=None) -> int:
     mode.add_argument("--stream-only", action="store_true",
                       help="allow unverifiable encoder options and verify stream format only")
     mode.add_argument("--best-effort", action="store_true",
-                      help="estimate keyframe spacing, match video properties and report deviations")
+                      help="sample the reference up to the target duration and warn on audio "
+                           "and video setting differences")
     parser.add_argument("-v", "--verbose", action="store_true", help="print the FFmpeg command")
     args = parser.parse_args(argv)
     try:

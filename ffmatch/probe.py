@@ -5,6 +5,7 @@ import re
 import subprocess
 import tempfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cache
@@ -67,11 +68,29 @@ def encoder_settings(path: Path, stream: dict) -> dict[str, str]:
     return {}
 
 
+def duration_us(metadata: dict) -> int | None:
+    """Use the container duration, falling back to the longest known stream."""
+    def duration(item):
+        try:
+            seconds = ratio(item.get("duration"))
+        except MatchError:
+            try:
+                seconds = ratio(item.get("duration_ts")) * ratio(item.get("time_base"))
+            except MatchError:
+                return 0
+        return int(seconds * 1_000_000)
+
+    return (duration(metadata.get("format", {}))
+            or max((duration(s) for s in metadata.get("streams", [])), default=0)
+            or None)
+
+
 @dataclass
 class Media:
     path: Path
     container: str
     streams: list[dict]
+    duration_us: int | None = None
 
     @classmethod
     def read(cls, path: Path, *, template=False):
@@ -92,7 +111,7 @@ class Media:
             streams.append(stream)
         if not streams:
             raise MatchError(f"No usable video or audio in {path}")
-        return cls(path, data["format"]["format_name"], streams)
+        return cls(path, data["format"]["format_name"], streams, duration_us(data))
 
     def get(self, kind: str) -> dict:
         for stream in self.streams:
@@ -122,7 +141,8 @@ class FrameStats:
         return max(self.gaps, key=lambda gap: (self.gaps[gap], gap), default=None)
 
 
-def check_frames(media: Media, video: dict, *, allow_vfr=False) -> FrameStats:
+def check_frames(media: Media, video: dict, *, allow_vfr=False,
+                 limit_us: int | None = None) -> FrameStats:
     """Measure cadence and complete keyframe intervals in presentation order."""
     time_base = ratio(video.get("time_base"))
     try:
@@ -131,13 +151,18 @@ def check_frames(media: Media, video: dict, *, allow_vfr=False) -> FrameStats:
         if not allow_vfr:
             raise
         fps = ratio(video.get("avg_frame_rate"))
+    if limit_us == 0:
+        return FrameStats(fps, False, 0, Counter())
     step = 1 / (fps * time_base)
     fields = "best_effort_timestamp,width,height,pix_fmt,interlaced_frame,key_frame"
     gaps = Counter()
     last_key = None
     variable = False
-    command = [*PROBE, "-select_streams", str(video["index"]), "-show_frames",
-               "-show_entries", f"frame={fields}", "-of", "compact=p=0", str(media.path)]
+    command = [*PROBE, "-threads", "0", "-select_streams", str(video["index"])]
+    if limit_us is not None:
+        command += ["-read_intervals", f"%+{limit_us}us"]
+    command += ["-show_frames", "-show_entries", f"frame={fields}",
+                "-of", "compact=p=0", str(media.path)]
     with tempfile.TemporaryFile() as errors, subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=errors, encoding="utf8", errors="replace"
     ) as proc:
@@ -184,10 +209,28 @@ def check_frames(media: Media, video: dict, *, allow_vfr=False) -> FrameStats:
     return FrameStats(fps, variable, count, gaps)
 
 
-def check_audio(media: Media) -> None:
+def check_audio(media: Media, *, limit_us: int | None = None) -> None:
     """Require decodable, nonempty audio without keeping the samples in memory."""
-    if not any(s["codec_type"] == "audio" for s in media.streams):
+    if limit_us == 0 or not any(s["codec_type"] == "audio" for s in media.streams):
         return
+    limit = ["-t", f"{limit_us}us"] if limit_us is not None else []
     run(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-abort_on", "empty_output",
-         "-protocol_whitelist", "file", "-i", str(media.path), "-map", "0:a:0",
+         "-protocol_whitelist", "file", "-threads", "0", *limit, "-i", str(media.path), "-map", "0:a:0",
          "-f", "null", "-"])
+
+
+def scan(media: Media, *, parallel=False, allow_vfr=False,
+         limit_us: int | None = None) -> FrameStats | None:
+    """Scan both tracks. None means full validation and zero means metadata only."""
+    video = next((s for s in media.streams if s["codec_type"] == "video"), None)
+    if parallel and video and len(media.streams) > 1 and limit_us != 0:
+        # Keep the streaming frame reader on the main thread for Ctrl+C.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            audio = worker.submit(check_audio, media, limit_us=limit_us)
+            frames = check_frames(media, video, allow_vfr=allow_vfr, limit_us=limit_us)
+            audio.result()
+            return frames
+    check_audio(media, limit_us=limit_us)
+    if video:
+        return check_frames(media, video, allow_vfr=allow_vfr, limit_us=limit_us)
+    return None
