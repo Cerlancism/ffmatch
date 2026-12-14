@@ -1,0 +1,36 @@
+name: Windows launchers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ffmatch.sh
+      - ffmatch.cmd
+      - ffmatch/**
+      - tests/test_wrapper.py
+      - .gitattributes
+      - .github/workflows/windows-launchers.yml
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test native launcher from another directory
+        run: python -m unittest tests.test_wrapper -v
+      - name: Create the environment from Git Bash
+        shell: bash
+        run: |
+          ./ffmatch.sh --help
+          test -f .venv/Scripts/python.exe
+          root=$(pwd)
+          cd ..
+          "$root/ffmatch.sh" --help
+      - name: Reuse the environment from PowerShell
+        run: .\ffmatch.cmd --help

@@ -9,10 +9,12 @@ stream configuration. The CLI checks the result before making it available.
 Install Python 3.10+ and put FFmpeg and ffprobe on your PATH. Tested with
 FFmpeg 7.1.6, including libx264 and libx265. No Python runtime dependencies.
 
-On Linux or macOS, run the launcher from the checkout. The first run creates
-`.venv` beside the script using `python3 -m venv`. Later runs reuse it.
-The launcher runs the current source directly, so updates take effect without
-reinstalling. No activation or package downloads are needed.
+Run the launcher from the checkout. The first run creates `.venv` beside the
+script. Later runs reuse it. Both launchers run the current source directly,
+so updates take effect without reinstalling. No activation or package downloads
+are needed.
+
+**Git Bash on Windows, Linux or macOS**
 
 ```sh
 ./ffmatch.sh --help
@@ -21,13 +23,26 @@ reinstalling. No activation or package downloads are needed.
 ./ffmatch.sh --stream-only example.mp4 "phone footage.mov" result.mp4
 ```
 
-You can call the script from another directory. Relative media paths resolve
+**PowerShell or Command Prompt on Windows**
+
+```powershell
+.\ffmatch.cmd --help
+.\ffmatch.cmd --best-effort reference.mp4 "phone footage.mov" matched.mp4
+```
+
+On Windows, install Python 3.10+ with `venv` support and make sure `ffmpeg.exe`
+and `ffprobe.exe` are on PATH. Git Bash and the native launcher try `py -3`,
+`python`, then `python3` and share `.venv\Scripts\python.exe`. In Git Bash,
+use paths like `/c/Videos/clip.mp4` or `C:/Videos/clip.mp4`. WSL uses Linux
+Python. Use a separate checkout for WSL to keep the two environments apart.
+
+You can call either script from another directory. Relative media paths resolve
 from your working directory. All arguments and the CLI exit status pass through.
 
 Alternatively, run `python3 -m ffmatch` from the repository root or install
 the standalone `ffmatch` command with `python3 -m pip install .` in a virtual
 environment. The examples below use the installed command. You can substitute
-`./ffmatch.sh` for `ffmatch`.
+`./ffmatch.sh` or `.\ffmatch.cmd` for `ffmatch`.
 
 Use the same extension for the reference and output. Choose a new output path.
 The parent directory must exist and support hard links. Paths with spaces work
