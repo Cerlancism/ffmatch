@@ -1,8 +1,10 @@
 """Translate verified media properties into explicit FFmpeg arguments."""
 
 import re
+from dataclasses import dataclass
+from fractions import Fraction
 
-from .probe import MatchError, Media, ratio
+from .probe import FrameStats, MatchError, Media, ratio
 
 MUXERS = {
     ".mp4": "mp4", ".m4v": "mp4", ".m4a": "ipod", ".mov": "mov",
@@ -21,6 +23,28 @@ PROFILES = {"High": "high", "Main": "main", "Constrained Baseline": "baseline",
 PRESETS = {"0": "ultrafast", "1": "superfast", "2": "veryfast", "4": "faster",
            "6": "fast", "7": "medium", "8": "slow", "9": "slower",
            "10": "veryslow", "11": "placebo"}
+AV1_PROFILES = {"Main": "0", "High": "1", "Professional": "2"}
+
+
+@dataclass(frozen=True)
+class VideoPlan:
+    fps: Fraction
+    keyint: int | None
+    fixed: bool
+    origin: str
+
+    @classmethod
+    def from_reference(cls, frames: FrameStats, settings: dict):
+        declared = settings.get("keyint", "")
+        maximum = int(declared) if re.fullmatch(r"[1-9][0-9]{0,8}", declared) else None
+        # Repeated equal gaps can reveal forced keyframes below the encoder limit.
+        if len(frames.gaps) == 1 and sum(frames.gaps.values()) >= 2:
+            return cls(frames.fps, frames.interval, True, "repeated spacing")
+        if maximum:
+            return cls(frames.fps, maximum, False, "encoder maximum")
+        if frames.interval:
+            return cls(frames.fps, frames.interval, False, "observed spacing")
+        return cls(frames.fps, None, False, "unknown, using encoder default")
 
 
 def unavailable(codec: str) -> MatchError:
@@ -30,7 +54,7 @@ def unavailable(codec: str) -> MatchError:
     )
 
 
-def x26x_args(codec: str, options: dict) -> list[str]:
+def x26x_args(codec: str, options: dict, *, level=None) -> list[str]:
     """Only forward known numeric controls. Never pass raw SEI text to an encoder."""
     avc = codec == "h264"
     args = []
@@ -52,6 +76,13 @@ def x26x_args(codec: str, options: dict) -> list[str]:
             if value.isdigit() and 1 <= int(value) <= 128:
                 params[key.replace("_", "-")] = value
     else:
+        if re.fullmatch(r"[1-6][0-2]", options.get("level-idc", "")):
+            params["level-idc"] = options["level-idc"]
+        elif level and level > 0 and level % 3 == 0 and options.get("rc") != "cqp":
+            # HEVC general_level_idc is 30 times the level, x265 accepts tenths.
+            params["level-idc"] = str(level // 3)
+        if options.get("high-tier") in ("0", "1"):
+            params["high-tier"] = options["high-tier"]
         pools = options.get("numa-pools", "")
         if pools == "none" or (pools.isdigit() and 1 <= int(pools) <= 128):
             params["pools"] = pools
@@ -64,7 +95,7 @@ def x26x_args(codec: str, options: dict) -> list[str]:
         args += ["-qp:v", str(int(options["qp"]))]
     elif rc in ("abr", "cbr"):
         args += ["-b:v", f"{int(options['bitrate'])}k"]
-    else:
+    elif options:
         raise MatchError(f"Unsupported video rate control: {rc}")
     if options.get("nal_hrd") in ("cbr", "vbr"):
         params["nal-hrd"] = options["nal_hrd"]
@@ -74,10 +105,10 @@ def x26x_args(codec: str, options: dict) -> list[str]:
     return args
 
 
-def video_filter(video: dict) -> str:
+def video_filter(video: dict, fps: Fraction | None = None) -> str:
     width, height = int(video["width"]), int(video["height"])
     sar = ratio(video.get("sample_aspect_ratio", "1:1"))
-    fps = ratio(video.get("r_frame_rate"))
+    fps = fps or ratio(video.get("r_frame_rate"))
     if width <= 0 or height <= 0 or width % 2 or height % 2:
         raise MatchError("Reference dimensions must be positive and even")
     # dar is evaluated after FFmpeg autorotation. Divide by *output* pixel aspect.
@@ -92,7 +123,8 @@ def video_filter(video: dict) -> str:
             f"setsar={sar.numerator}/{sar.denominator}:max=65535")
 
 
-def video_args(video: dict, source: dict, settings: dict, stream_only: bool) -> list[str]:
+def video_args(video: dict, source: dict, settings: dict, stream_only: bool,
+               plan: VideoPlan | None = None) -> list[str]:
     codec = video["codec_name"]
     if codec not in VIDEO:
         raise MatchError(f"Unsupported video codec: {codec}")
@@ -106,23 +138,51 @@ def video_args(video: dict, source: dict, settings: dict, stream_only: bool) -> 
     for key in ("color_primaries", "color_transfer"):
         if source.get(key) and video.get(key) and source[key] != video[key]:
             raise MatchError(f"Unsupported color conversion: {key}")
-    if not stream_only and codec != "rawvideo" and not settings:
+    if not (stream_only or plan) and codec != "rawvideo" and not settings:
         raise unavailable(codec)
-    filters = video_filter(video)
-    if settings.get("chromaloc") == "0":
-        # HEVC distinguishes implicit left chroma from an explicit location in the VUI.
+    filters = video_filter(video, plan.fps if plan else None)
+    if settings.get("chromaloc") == "0" or (plan and not video.get("chroma_location")):
+        # Do not inherit an explicit location when the reference leaves it implicit.
         filters += ",setparams=chroma_location=0"
     args = ["-c:v", VIDEO[codec], "-vf", filters, "-pix_fmt", video["pix_fmt"]]
+    level = video.get("level", -1)
+    if plan and plan.keyint and codec != "rawvideo":
+        args += ["-g:v", str(plan.keyint)]
+        if plan.fixed and codec in ("av1", "vp8", "vp9"):
+            # Forced timestamps can create adjacent keyframes in libaom.
+            args += ["-keyint_min:v", str(plan.keyint)]
+        elif plan.fixed:
+            args += ["-force_key_frames:v", f"expr:gte(n,n_forced*{plan.keyint})"]
+            if settings:
+                settings = dict(settings, keyint=str(plan.keyint), scenecut="0")
+            elif codec == "h264":
+                args += ["-sc_threshold:v", "0"]
     if codec in ("h264", "hevc"):
         if video.get("profile") in PROFILES:
             args += ["-profile:v", PROFILES[video["profile"]]]
-        if codec == "h264" and video.get("level", 0) > 0:
-            args += ["-level:v", str(video["level"] / 10)]
+        if codec == "h264" and level > 0:
+            args += ["-level:v", "1b" if level == 9 else str(level / 10)]
         if video.get("codec_tag_string") in ("hvc1", "hev1", "avc1", "avc3"):
             args += ["-tag:v", video["codec_tag_string"]]
-    if settings:
-        args += x26x_args(codec, settings)
-    elif codec not in ("rawvideo", "ffv1") and video.get("bit_rate"):
+        if plan and not settings and video.get("has_b_frames") == 0:
+            args += ["-bf:v", "0"]
+        if settings or (plan and codec == "hevc"):
+            args += x26x_args(codec, settings, level=level if plan else None)
+    elif plan and codec == "av1":
+        profile = AV1_PROFILES.get(video.get("profile"))
+        if profile:
+            args += ["-profile:v", profile]
+        # AV1 uses a zero-based index (0 means level 2.0). 31 is unconstrained.
+        if 0 <= level <= 23:
+            args += ["-aom-params", f"target-seq-level-idx={level}"]
+        args += ["-cpu-used:v", "6"]
+    elif plan and codec == "vp9":
+        if level > 0:
+            args += ["-level:v", str(level / 10)]
+        profile = re.fullmatch(r"Profile ([0-3])", video.get("profile", ""))
+        if profile:
+            args += ["-profile:v", profile[1]]
+    if not settings and codec not in ("rawvideo", "ffv1") and video.get("bit_rate"):
         args += ["-b:v", str(int(video["bit_rate"]))]
     for key, flag in [("color_range", "color_range"), ("color_space", "colorspace"),
                       ("color_transfer", "color_trc"), ("color_primaries", "color_primaries"),
@@ -158,7 +218,8 @@ def audio_args(audio: dict, stream_only: bool) -> list[str]:
     return args
 
 
-def command(ref: Media, target: Media, settings: dict, stream_only: bool) -> list[str]:
+def command(ref: Media, target: Media, settings: dict, stream_only: bool,
+            plan: VideoPlan | None = None) -> list[str]:
     suffix = ref.path.suffix.lower()
     if suffix not in MUXERS:
         raise MatchError(f"Unsupported reference extension: {suffix}")
@@ -170,10 +231,10 @@ def command(ref: Media, target: Media, settings: dict, stream_only: bool) -> lis
         source = target.get(kind)
         args += ["-map", f"0:{source['index']}"]
         if kind == "video":
-            args += video_args(stream, source, settings, stream_only)
+            args += video_args(stream, source, settings, stream_only, plan)
             if MUXERS[suffix] in ("mov", "mp4"):
                 base = ratio(stream["time_base"])
-                if base.numerator == 1:
+                if base.numerator == 1 and (not plan or base.denominator % plan.fps.numerator == 0):
                     args += ["-video_track_timescale", str(base.denominator)]
         else:
             args += audio_args(stream, stream_only)

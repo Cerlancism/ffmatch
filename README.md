@@ -17,6 +17,7 @@ reinstalling. No activation or package downloads are needed.
 ```sh
 ./ffmatch.sh --help
 ./ffmatch.sh reference.wav recording.flac matched.wav
+./ffmatch.sh --best-effort reference.webm footage.mp4 matched.webm
 ./ffmatch.sh --stream-only example.mp4 "phone footage.mov" result.mp4
 ```
 
@@ -31,6 +32,43 @@ environment. The examples below use the installed command. You can substitute
 Use the same extension for the reference and output. Choose a new output path.
 The parent directory must exist and support hard links. Paths with spaces work
 when quoted. Use `-v` to see the FFmpeg command.
+
+## Best-effort video matching
+
+Use `--best-effort` for AV1, files with missing encoder metadata, or video
+where the original settings cannot be reproduced exactly.
+
+```sh
+./ffmatch.sh --best-effort reference.mp4 "my footage.mov" matched.mp4
+```
+
+The CLI prints the requested and measured video settings to stderr. It
+checks the decoded output and reports differences before saving it.
+
+| Property | How it is matched |
+| --- | --- |
+| Frame rate | Preserve rational rates such as 24000/1001. For a variable-rate reference, use its average as a constant rate and report the conversion. |
+| Keyframe interval (GOP) | Scan keyframes in display order. Two or more identical gaps with no other gap lengths indicate fixed spacing. Otherwise use the recorded encoder maximum, then the most frequent observed gap, preferring the longer gap on ties. |
+| Color depth and chroma | Request the reference pixel format, including component depth and subsampling. Compare the result and report color range, matrix, transfer, primaries or chroma location differences. |
+| Profile and level | Request supported H.264, HEVC, VP9 and AV1 profiles and levels. Check the signaled result because encoders can select a different level. |
+
+For AV1, the FFmpeg build needs `libaom-av1`. The launcher requests the
+reference sequence level index and profile (Main, High or Professional).
+For a fixed interval, it sets the minimum and maximum keyframe distance
+to the same number of frames. For example, a 10-bit Main reference at
+24000/1001 fps with keyframes every eight frames should produce a report
+containing `yuv420p10le (10-bit), keyframe interval 8`.
+
+An incomplete final GOP is excluded from the estimate. With no complete
+gap and no recorded maximum, ffmatch reports the interval as unknown and
+uses the encoder default. Scene changes can affect actual spacing. Matching
+10-bit output cannot restore precision lost in an 8-bit source.
+
+Best-effort mode still requires the reference container, video codec,
+resolution, pixel aspect ratio and track structure. Audio uses the same
+checks as `--stream-only`. Decode failures, unsupported conversions and
+encoder errors still stop the command. Use the default mode when a
+video setting mismatch must prevent publication.
 
 ## What can be matched exactly?
 
@@ -90,8 +128,8 @@ variable-rate MP3 can fail.
   tag, profile, sample format, sample rate, channel count, layout and bit
   depth. Both modes compare SHA-256 codec header hashes for H.264, HEVC,
   AAC and Opus. Chapters and descriptive metadata are outside the match.
-- Use progressive SDR references with constant frame rate, even dimensions
-  and no rotation. The full reference and output are decoded to check
+- Use progressive SDR references with even dimensions and no rotation.
+  Variable frame rates require `--best-effort`. The full reference and output are decoded to check
   timestamps and audio readability. This adds processing time. Unusual
   encoder options, different encoder versions or a different muxer can
   cause a strict comparison to fail.
@@ -119,4 +157,4 @@ python3 -m unittest discover -v
 ```
 
 Tests generate short media fixtures locally. They require FFmpeg with
-libx264 and AAC. The HEVC test runs when libx265 is available.
+libx264 and AAC. HEVC and 10-bit AV1 tests run when their encoders are available.

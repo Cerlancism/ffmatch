@@ -1,16 +1,19 @@
 """End-to-end tests use short synthetic media and the real command-line tools."""
 
+import io
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections import Counter
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
 
 from ffmatch.cli import transcode
-from ffmatch.encode import x26x_args
-from ffmatch.probe import MatchError, Media, encoder_settings
+from ffmatch.encode import VideoPlan, x26x_args
+from ffmatch.probe import FrameStats, MatchError, Media, check_frames, encoder_settings
 
 
 def make(path, *args):
@@ -23,6 +26,19 @@ def lavfi(spec):
 
 
 class ArgumentTests(unittest.TestCase):
+    def test_interval_inference(self):
+        frames = FrameStats(Fraction(24), False, 120, Counter([12, 48, 12, 48]))
+        self.assertEqual(VideoPlan.from_reference(frames, {}).keyint, 48)
+        maximum = VideoPlan.from_reference(frames, {"keyint": "60"})
+        self.assertEqual(maximum.keyint, 60)
+        self.assertFalse(maximum.fixed)
+        frames.gaps.clear()
+        self.assertIsNone(VideoPlan.from_reference(frames, {}).keyint)
+        frames.gaps.update([24, 24])
+        forced = VideoPlan.from_reference(frames, {"keyint": "250"})
+        self.assertTrue(forced.fixed)
+        self.assertEqual(forced.keyint, 24)
+
     def test_untrusted_encoder_record(self):
         args = x26x_args("h264", {"rc": "crf", "crf": "18", "keyint": "2:stats=file",
                                   "threads": "999999", "stats": "file"})
@@ -165,6 +181,98 @@ class TranscodeTests(unittest.TestCase):
                    "-vf", "select='not(eq(n,7))'", "-fps_mode", "vfr", "-c:v", "libx264")
         error = self.cli(ref, self.square, self.out / "out.mp4", success=False)
         self.assertIn("irregular frame rate", error)
+        output = self.out / "average.mp4"
+        messages = self.cli("--best-effort", ref, self.square, output)
+        self.assertIn("variable frame rate", messages)
+        expected = Media.read(ref).get("video")["avg_frame_rate"]
+        self.assertEqual(Media.read(output).get("video")["r_frame_rate"], expected)
+
+    def check_match(self, ref, output, interval):
+        expected = Media.read(ref).get("video")
+        result = Media.read(output)
+        actual = result.get("video")
+        for key in ("codec_name", "profile", "level", "pix_fmt", "width", "height",
+                    "r_frame_rate", "color_range", "color_space", "color_primaries",
+                    "color_transfer"):
+            self.assertEqual(expected.get(key), actual.get(key), key)
+        stats = check_frames(result, actual)
+        self.assertEqual(stats.gaps, Counter({interval: (stats.count - 1) // interval}))
+
+    def test_h264_without_encoder_record(self):
+        ref = make(self.out / "stripped.mp4", *lavfi("testsrc2=s=160x96:r=24000/1001:d=1.5"),
+                   "-c:v", "libx264", "-g", "8", "-sc_threshold", "0", "-level:v", "4.1",
+                   "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                   "-bsf:v", "filter_units=remove_types=6")
+        self.assertFalse(encoder_settings(ref, Media.read(ref).get("video")))
+        output = self.out / "matched.mp4"
+        self.cli(ref, self.square, output, success=False)
+        messages = self.cli("--best-effort", ref, self.square, output)
+        self.assertIn("repeated spacing", messages)
+        self.assertIn("level 4.1", messages)
+        self.check_match(ref, output, 8)
+
+    def test_hevc_explicit_level(self):
+        if "libx265" not in subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], text=True):
+            self.skipTest("requires libx265")
+        ref = make(self.out / "hevc.mp4", *lavfi("testsrc2=s=160x96:r=30000/1001:d=1.5"),
+                   "-c:v", "libx265", "-g", "10", "-x265-params",
+                   "pools=none:log-level=error:level-idc=4.1:scenecut=0")
+        output = self.out / "out.mp4"
+        messages = self.cli("--best-effort", "-v", ref, self.square, output)
+        self.assertIn("level-idc=41", messages)
+        self.check_match(ref, output, 10)
+
+    def test_av1_ten_bit_fractional_rate(self):
+        enc = subprocess.check_output(["ffmpeg", "-hide_banner", "-h", "encoder=libaom-av1"],
+                                      text=True)
+        if "yuv420p10le" not in enc:
+            self.skipTest("requires 10-bit libaom")
+        ref = make(self.out / "av1.mp4", *lavfi("testsrc2=s=160x96:r=24000/1001:d=1.5"),
+                   "-c:v", "libaom-av1", "-cpu-used", "8", "-pix_fmt", "yuv420p10le",
+                   "-g", "8", "-keyint_min", "8", "-crf", "32")
+        output = self.out / "av1-out.mp4"
+        messages = self.cli("--best-effort", "-v", ref, self.wide, output)
+        self.assertIn("target-seq-level-idx=0", messages)
+        self.assertIn("10-bit", messages)
+        self.assertIn("level 2.0", messages)
+        self.check_match(ref, output, 8)
+
+    def test_av1_webm_with_opus(self):
+        enc = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], text=True)
+        if "libaom-av1" not in enc or "libopus" not in enc:
+            self.skipTest("requires libaom and libopus")
+        ref = make(self.out / "example.webm", *lavfi("color=s=192x108:r=25:d=1"),
+                   *lavfi("sine=d=1"), "-c:v", "libaom-av1", "-cpu-used", "8",
+                   "-g", "6", "-keyint_min", "6", "-c:a", "libopus")
+        output = self.out / "result.webm"
+        messages = self.cli("--best-effort", ref, self.square, output)
+        self.assertIn("8-bit", messages)
+        self.check_match(ref, output, 6)
+        self.assertEqual(Media.read(output).get("audio")["codec_name"], "opus")
+
+    def test_best_effort_warns_on_level_but_rejects_wrong_size(self):
+        for size in ("160x90", "128x96"):
+            output = self.out / f"{size}.mp4"
+            with patch("ffmatch.cli.command", return_value=[
+                "ffmpeg", "-v", "error", *lavfi(f"color=s={size}:r=24:d=1"),
+                "-c:v", "libx264", "-level:v", "4.1"
+            ]), patch("sys.stderr", new_callable=io.StringIO) as messages:
+                if size == "160x90":
+                    transcode(self.wide, self.square, output, best_effort=True)
+                    self.assertIn("warning: video.level", messages.getvalue())
+                    self.assertTrue(output.exists())
+                else:
+                    with self.assertRaisesRegex(MatchError, "video.width"):
+                        transcode(self.wide, self.square, output, best_effort=True)
+                    self.assertFalse(output.exists())
+
+    def test_short_reference_and_aac(self):
+        ref = make(self.out / "av.mp4", "-i", self.wide, "-i", self.aac, "-c", "copy")
+        output = self.out / "out.mp4"
+        messages = self.cli("--best-effort", ref, self.square, output)
+        self.assertIn("encoder maximum", messages)
+        self.assertEqual(Media.read(output).get("audio")["codec_name"], "aac")
+        self.check_match(ref, output, 12)
 
 
 if __name__ == "__main__":

@@ -4,8 +4,10 @@ import json
 import re
 import subprocess
 import tempfile
+from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import cache
 from pathlib import Path
 
 
@@ -99,10 +101,41 @@ class Media:
         raise MatchError(f"Missing required {kind} track in {self.path}")
 
 
-def check_frames(media: Media, video: dict) -> None:
-    """Check presentation timestamps throughout the file, with bounded memory."""
-    step = 1 / (ratio(video.get("r_frame_rate")) * ratio(video.get("time_base")))
-    fields = "best_effort_timestamp,width,height,pix_fmt,interlaced_frame"
+@cache
+def pixel_depths() -> dict[str, int]:
+    """Use component depth, not total bits per pixel (which includes chroma)."""
+    data = json.loads(run(["ffprobe", "-v", "error", "-show_pixel_formats", "-of", "json"]))
+    return {fmt["name"]: fmt["components"][0]["bit_depth"]
+            for fmt in data["pixel_formats"] if fmt.get("components")}
+
+
+@dataclass
+class FrameStats:
+    fps: Fraction
+    variable: bool
+    count: int
+    gaps: Counter[int]
+
+    @property
+    def interval(self) -> int | None:
+        # Favor the longer gap on ties, since scene cuts can shorten a GOP.
+        return max(self.gaps, key=lambda gap: (self.gaps[gap], gap), default=None)
+
+
+def check_frames(media: Media, video: dict, *, allow_vfr=False) -> FrameStats:
+    """Measure cadence and complete keyframe intervals in presentation order."""
+    time_base = ratio(video.get("time_base"))
+    try:
+        fps = ratio(video.get("r_frame_rate"))
+    except MatchError:
+        if not allow_vfr:
+            raise
+        fps = ratio(video.get("avg_frame_rate"))
+    step = 1 / (fps * time_base)
+    fields = "best_effort_timestamp,width,height,pix_fmt,interlaced_frame,key_frame"
+    gaps = Counter()
+    last_key = None
+    variable = False
     command = [*PROBE, "-select_streams", str(video["index"]), "-show_frames",
                "-show_entries", f"frame={fields}", "-of", "compact=p=0", str(media.path)]
     with tempfile.TemporaryFile() as errors, subprocess.Popen(
@@ -124,10 +157,16 @@ def check_frames(media: Media, video: dict) -> None:
                     raise MatchError("Cannot verify frame timestamps") from None
                 if count == 0:
                     start = pts
+                if values.get("key_frame") == "1":
+                    if last_key is not None:
+                        gaps[count - last_key] += 1
+                    last_key = count
                 # Allow rounding to the muxer's time base (e.g. milliseconds in MKV).
                 delta = (pts - start) * step.denominator - count * step.numerator
                 if abs(delta) * 2 > step.denominator:
-                    raise MatchError(f"Variable or irregular frame rate at frame {count} in {media.path}")
+                    if not allow_vfr:
+                        raise MatchError(f"Variable or irregular frame rate at frame {count} in {media.path}")
+                    variable = True
                 count += 1
         except BaseException:
             proc.kill()
@@ -137,6 +176,12 @@ def check_frames(media: Media, video: dict) -> None:
         detail = errors.read(2000).decode(errors="replace")
         if proc.returncode or detail or not count:
             raise MatchError(f"Video scan failed for {media.path}: {detail or 'no decodable frames'}")
+    if variable:
+        try:
+            fps = ratio(video.get("avg_frame_rate"))
+        except MatchError:
+            fps = ratio(count - 1) / (ratio(pts - start) * time_base)
+    return FrameStats(fps, variable, count, gaps)
 
 
 def check_audio(media: Media) -> None:
